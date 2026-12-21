@@ -86,33 +86,86 @@ class StatusCode:
 # =============================================================================
 
 class UADPFlags:
-    """Flags para UADP NetworkMessage Header."""
-    # Byte 1: UADPVersion (bits 0-3) + Flags (bits 4-7)
+    """
+    Flags do cabeçalho da UADP NetworkMessage (Part 14, §7.2.2.2).
+
+    Byte UADPVersion/Flags:
+      bits 0-3  UADPVersion (= 1)
+      bit 4     PublisherId presente
+      bit 5     GroupHeader presente
+      bit 6     PayloadHeader presente
+      bit 7     ExtendedFlags1 presente
+    """
     VERSION_MASK = 0x0F
     PUBLISHER_ID_ENABLED = 0x10
     GROUP_HEADER_ENABLED = 0x20
     PAYLOAD_HEADER_ENABLED = 0x40
     EXTENDED_FLAGS1_ENABLED = 0x80
-    
-    # PublisherId Types
+
+    # ExtendedFlags1, bits 0-2: tipo do PublisherId
+    # (sem ExtendedFlags1, o PublisherId é Byte)
+    PUBLISHER_ID_TYPE_MASK = 0x07
     PUBLISHER_ID_BYTE = 0x00
     PUBLISHER_ID_UINT16 = 0x01
     PUBLISHER_ID_UINT32 = 0x02
     PUBLISHER_ID_UINT64 = 0x03
     PUBLISHER_ID_STRING = 0x04
 
+    # ExtendedFlags1, bits 3-7
+    EXT1_DATASET_CLASS_ID = 0x08
+    EXT1_SECURITY = 0x10
+    EXT1_TIMESTAMP = 0x20
+    EXT1_PICOSECONDS = 0x40
+    EXT1_EXTENDED_FLAGS2 = 0x80
+
+    # ExtendedFlags2
+    EXT2_CHUNK = 0x01
+    EXT2_PROMOTED_FIELDS = 0x02
+    EXT2_MESSAGE_TYPE_MASK = 0x1C   # bits 2-4; 000 = DataSetMessage
+
+    # GroupFlags (GroupHeader)
+    GROUP_WRITER_GROUP_ID = 0x01
+    GROUP_GROUP_VERSION = 0x02
+    GROUP_NETWORK_MESSAGE_NUMBER = 0x04
+    GROUP_SEQUENCE_NUMBER = 0x08
+
 
 class UADPDataSetFlags:
-    """Flags para UADP DataSetMessage Header."""
+    """
+    Flags do cabeçalho da DataSetMessage (Part 14, §7.2.2.3.4).
+
+    DataSetFlags1:
+      bit 0     Valid
+      bits 1-2  FieldEncoding (00 Variant, 01 RawData, 10 DataValue)
+      bit 3     DataSetMessageSequenceNumber presente
+      bit 4     Status presente
+      bit 5     ConfigurationVersionMajorVersion presente
+      bit 6     ConfigurationVersionMinorVersion presente
+      bit 7     DataSetFlags2 presente
+    DataSetFlags2:
+      bits 0-3  tipo (0 KeyFrame, 1 DeltaFrame, 2 Event, 3 KeepAlive)
+      bit 4     Timestamp presente
+      bit 5     PicoSeconds presente
+    """
     VALID = 0x01
     FIELD_ENCODING_VARIANT = 0x00
     FIELD_ENCODING_RAWDATA = 0x01
     FIELD_ENCODING_DATAVALUE = 0x02
+    FIELD_ENCODING_MASK = 0x06
     SEQUENCE_NUMBER_ENABLED = 0x08
     STATUS_ENABLED = 0x10
     CONFIG_VERSION_MAJOR_ENABLED = 0x20
     CONFIG_VERSION_MINOR_ENABLED = 0x40
     FLAGS2_ENABLED = 0x80
+
+    # DataSetFlags2
+    MESSAGE_TYPE_MASK = 0x0F
+    KEY_FRAME = 0x00
+    DELTA_FRAME = 0x01
+    EVENT = 0x02
+    KEEP_ALIVE = 0x03
+    TIMESTAMP_ENABLED = 0x10
+    PICOSECONDS_ENABLED = 0x20
 
 
 # =============================================================================
@@ -215,6 +268,13 @@ class UADPEncoder:
         return ustruct.pack('<i', len(value)) + value
     
     @staticmethod
+    def encode_guid(value):
+        """Codifica Guid (16 bytes, já na ordem do fio)."""
+        if len(value) != 16:
+            raise ValueError("Guid deve ter 16 bytes")
+        return bytes(value)
+
+    @staticmethod
     def encode_status_code(code):
         """Codifica StatusCode (UInt32)."""
         return ustruct.pack('<I', code)
@@ -248,6 +308,7 @@ class UADPEncoder:
             OPCUATypes.DOUBLE: UADPEncoder.encode_double,
             OPCUATypes.STRING: UADPEncoder.encode_string,
             OPCUATypes.DATETIME: UADPEncoder.encode_datetime,
+            OPCUATypes.GUID: UADPEncoder.encode_guid,
             OPCUATypes.BYTESTRING: UADPEncoder.encode_bytestring,
         }
         
@@ -359,6 +420,14 @@ class UADPDecoder:
         return (value, offset + length)
     
     @staticmethod
+    def decode_guid(data, offset=0):
+        """Decodifica Guid (16 bytes)."""
+        value = bytes(data[offset:offset + 16])
+        if len(value) != 16:
+            raise ValueError("Guid truncado")
+        return (value, offset + 16)
+
+    @staticmethod
     def decode_value(data, type_id, offset=0):
         """Decodifica valor baseado no tipo."""
         decoders = {
@@ -375,6 +444,7 @@ class UADPDecoder:
             OPCUATypes.DOUBLE: UADPDecoder.decode_double,
             OPCUATypes.STRING: UADPDecoder.decode_string,
             OPCUATypes.DATETIME: UADPDecoder.decode_datetime,
+            OPCUATypes.GUID: UADPDecoder.decode_guid,
             OPCUATypes.BYTESTRING: UADPDecoder.decode_bytestring,
         }
         
@@ -463,97 +533,221 @@ class UADPDataValue:
 # UADP DataSetMessage
 # =============================================================================
 
+class UADPVariant:
+    """
+    Variant binário (Part 6, §5.2.2.16): EncodingMask (tipo nos bits 0-5,
+    bit 7 = array, bit 6 = dimensões) seguido do valor.
+    """
+
+    ARRAY_VALUES = 0x80
+    ARRAY_DIMENSIONS = 0x40
+    TYPE_MASK = 0x3F
+
+    @staticmethod
+    def encode(value, type_id=None):
+        if type_id is None:
+            type_id = OPCUATypes.from_python(value)
+        if value is None:
+            return bytes([0])  # Variant nulo
+        return bytes([type_id]) + UADPEncoder.encode_value(value, type_id)
+
+    @staticmethod
+    def decode(data, offset=0):
+        """Retorna (valor, type_id, novo_offset). Arrays viram listas."""
+        mask = data[offset]
+        offset += 1
+        type_id = mask & UADPVariant.TYPE_MASK
+        if type_id == 0:
+            return (None, 0, offset)
+        if mask & UADPVariant.ARRAY_VALUES:
+            length, offset = UADPDecoder.decode_int32(data, offset)
+            values = []
+            for _ in range(max(length, 0)):
+                v, offset = UADPDecoder.decode_value(data, type_id, offset)
+                values.append(v)
+            if mask & UADPVariant.ARRAY_DIMENSIONS:
+                ndims, offset = UADPDecoder.decode_int32(data, offset)
+                offset += 4 * max(ndims, 0)  # dimensões ignoradas
+            return (values, type_id, offset)
+        value, offset = UADPDecoder.decode_value(data, type_id, offset)
+        return (value, type_id, offset)
+
+
 class UADPDataSetMessage:
     """
-    DataSetMessage em formato UADP binário.
-    Contém campos de um DataSet.
+    DataSetMessage em formato UADP binário (Part 14, §7.2.2.3).
+
+    Por padrão usa o formato validado com o OPC Labs OpcCmd:
+    DataSetFlags1 = 0x01 (Valid, FieldEncoding Variant), sem número de
+    sequência, KeyFrame com FieldCount e um Variant por campo.
     """
-    
+
     def __init__(self, dataset_writer_id, sequence_number=0):
         self.dataset_writer_id = dataset_writer_id
         self.sequence_number = sequence_number
         self.fields = []  # Lista de (nome, valor, tipo)
-        self.field_encoding = UADPDataSetFlags.FIELD_ENCODING_RAWDATA
+        self.field_encoding = UADPDataSetFlags.FIELD_ENCODING_VARIANT
+        self.include_sequence_number = False
         self.status = StatusCode.GOOD
-    
+        # Preenchidos pelo decode
+        self.message_type = UADPDataSetFlags.KEY_FRAME
+        self.valid = True
+        self.timestamp = None
+        self.field_status = []  # StatusCode por campo (encoding DataValue)
+
     def add_field(self, name, value, type_id=None):
         """
         Adiciona campo ao DataSet.
-        
+
         Args:
-            name: Nome do campo (para referência, não codificado em RawData)
+            name: Nome do campo (não vai no fio; o subscriber usa o
+                  DataSetMetaData para saber os nomes)
             value: Valor do campo
             type_id: Tipo OPC UA (opcional, infere automaticamente)
         """
         if type_id is None:
             type_id = OPCUATypes.from_python(value)
         self.fields.append((name, value, type_id))
-    
+
     def add_data_value(self, name, data_value):
         """Adiciona UADPDataValue."""
         self.fields.append((name, data_value.value, data_value.type_id))
-    
+
     def encode(self):
-        """
-        Codifica DataSetMessage em UADP.
-        Usa RawData encoding (mais compacto).
-        """
+        """Codifica a DataSetMessage (KeyFrame) com o field_encoding atual."""
         buffer = bytearray()
-        
-        # DataSetMessage Header
-        # Flags1 (1 byte)
+
         flags1 = UADPDataSetFlags.VALID
-        flags1 |= (self.field_encoding << 1)
-        flags1 |= UADPDataSetFlags.SEQUENCE_NUMBER_ENABLED
+        flags1 |= (self.field_encoding << 1) & UADPDataSetFlags.FIELD_ENCODING_MASK
+        if self.include_sequence_number:
+            flags1 |= UADPDataSetFlags.SEQUENCE_NUMBER_ENABLED
+        # KeyFrame sem timestamp: DataSetFlags2 não é necessário
         buffer.append(flags1)
-        
-        # Flags2 (1 byte) - simplificado
-        flags2 = 0x00  # Nenhum campo extra
-        buffer.append(flags2)
-        
-        # SequenceNumber (2 bytes)
-        buffer.extend(ustruct.pack('<H', self.sequence_number & 0xFFFF))
-        
-        # Payload: RawData encoding
-        # Cada campo é codificado diretamente, sem tipo (subscriber precisa conhecer schema)
-        for name, value, type_id in self.fields:
-            buffer.extend(UADPEncoder.encode_value(value, type_id))
-        
+
+        if self.include_sequence_number:
+            buffer.extend(ustruct.pack('<H', self.sequence_number & 0xFFFF))
+
+        if self.field_encoding == UADPDataSetFlags.FIELD_ENCODING_RAWDATA:
+            # RawData: sem FieldCount e sem tipo; o subscriber precisa do schema
+            for name, value, type_id in self.fields:
+                buffer.extend(UADPEncoder.encode_value(value, type_id))
+        elif self.field_encoding == UADPDataSetFlags.FIELD_ENCODING_DATAVALUE:
+            buffer.extend(ustruct.pack('<H', len(self.fields)))
+            for name, value, type_id in self.fields:
+                buffer.append(0x01)  # DataValue com Value
+                buffer.extend(UADPVariant.encode(value, type_id))
+        else:
+            # Variant (§7.2.2.3.3.1): FieldCount + Variant por campo
+            buffer.extend(ustruct.pack('<H', len(self.fields)))
+            for name, value, type_id in self.fields:
+                buffer.extend(UADPVariant.encode(value, type_id))
+
         return bytes(buffer)
-    
+
     def encode_with_types(self):
+        """Mantido por compatibilidade: codificação Variant."""
+        saved = self.field_encoding
+        self.field_encoding = UADPDataSetFlags.FIELD_ENCODING_VARIANT
+        try:
+            return self.encode()
+        finally:
+            self.field_encoding = saved
+
+    @staticmethod
+    def decode(data, offset, end, dataset_writer_id=None,
+               raw_field_types=None, field_names=None):
         """
-        Codifica com informação de tipos (Variant encoding).
-        Maior mas auto-descritivo.
+        Decodifica uma DataSetMessage de data[offset:end].
+
+        Args:
+            raw_field_types: lista de type_ids, obrigatória só para RawData
+            field_names: lista de nomes dos campos (opcional; sem ela os
+                         campos ficam com nome None)
+
+        Returns:
+            UADPDataSetMessage
         """
-        buffer = bytearray()
-        
-        # Flags1
-        flags1 = UADPDataSetFlags.VALID
-        flags1 |= (UADPDataSetFlags.FIELD_ENCODING_VARIANT << 1)
-        flags1 |= UADPDataSetFlags.SEQUENCE_NUMBER_ENABLED
-        buffer.append(flags1)
-        
-        # Flags2
-        buffer.append(0x00)
-        
-        # SequenceNumber
-        buffer.extend(ustruct.pack('<H', self.sequence_number & 0xFFFF))
-        
-        # Field count
-        buffer.extend(ustruct.pack('<H', len(self.fields)))
-        
-        # Cada campo como Variant (TypeId + Value)
-        for name, value, type_id in self.fields:
-            buffer.append(type_id)  # TypeId (1 byte)
-            buffer.extend(UADPEncoder.encode_value(value, type_id))
-        
-        return bytes(buffer)
-    
+        msg = UADPDataSetMessage(dataset_writer_id)
+        flags1 = data[offset]
+        offset += 1
+        flags2 = 0
+        if flags1 & UADPDataSetFlags.FLAGS2_ENABLED:
+            flags2 = data[offset]
+            offset += 1
+
+        msg.valid = bool(flags1 & UADPDataSetFlags.VALID)
+        msg.field_encoding = (flags1 & UADPDataSetFlags.FIELD_ENCODING_MASK) >> 1
+        msg.message_type = flags2 & UADPDataSetFlags.MESSAGE_TYPE_MASK
+
+        if flags1 & UADPDataSetFlags.SEQUENCE_NUMBER_ENABLED:
+            msg.sequence_number, offset = UADPDecoder.decode_uint16(data, offset)
+            msg.include_sequence_number = True
+        if flags2 & UADPDataSetFlags.TIMESTAMP_ENABLED:
+            msg.timestamp, offset = UADPDecoder.decode_datetime(data, offset)
+        if flags2 & UADPDataSetFlags.PICOSECONDS_ENABLED:
+            offset += 2
+        if flags1 & UADPDataSetFlags.STATUS_ENABLED:
+            # Status da DataSetMessage: UInt16 (bits altos do StatusCode)
+            status, offset = UADPDecoder.decode_uint16(data, offset)
+            msg.status = status << 16
+        if flags1 & UADPDataSetFlags.CONFIG_VERSION_MAJOR_ENABLED:
+            offset += 4
+        if flags1 & UADPDataSetFlags.CONFIG_VERSION_MINOR_ENABLED:
+            offset += 4
+
+        if msg.message_type == UADPDataSetFlags.KEEP_ALIVE:
+            return msg
+        if msg.message_type not in (UADPDataSetFlags.KEY_FRAME,
+                                    UADPDataSetFlags.DELTA_FRAME,
+                                    UADPDataSetFlags.EVENT):
+            raise ValueError("tipo de DataSetMessage desconhecido: %d" % msg.message_type)
+
+        def name_of(i):
+            if field_names and i < len(field_names):
+                return field_names[i]
+            return None
+
+        enc = msg.field_encoding
+        if enc == UADPDataSetFlags.FIELD_ENCODING_RAWDATA:
+            if msg.message_type != UADPDataSetFlags.KEY_FRAME:
+                raise ValueError("RawData só é suportado em KeyFrame")
+            if raw_field_types is None:
+                raise ValueError(
+                    "RawData exige raw_field_types para o DataSetWriterId %s"
+                    % dataset_writer_id)
+            for i, type_id in enumerate(raw_field_types):
+                value, offset = UADPDecoder.decode_value(data, type_id, offset)
+                msg.fields.append((name_of(i), value, type_id))
+        elif enc in (UADPDataSetFlags.FIELD_ENCODING_VARIANT,
+                     UADPDataSetFlags.FIELD_ENCODING_DATAVALUE):
+            count, offset = UADPDecoder.decode_uint16(data, offset)
+            delta = msg.message_type == UADPDataSetFlags.DELTA_FRAME
+            for i in range(count):
+                index = i
+                if delta:
+                    index, offset = UADPDecoder.decode_uint16(data, offset)
+                if enc == UADPDataSetFlags.FIELD_ENCODING_VARIANT:
+                    value, type_id, offset = UADPVariant.decode(data, offset)
+                    status = StatusCode.GOOD
+                else:
+                    value, type_id, status, offset = _decode_datavalue(data, offset)
+                msg.fields.append((name_of(index), value, type_id))
+                msg.field_status.append(status)
+        else:
+            raise ValueError("FieldEncoding reservado: %d" % enc)
+
+        if offset > end:
+            raise ValueError("DataSetMessage passa do tamanho declarado")
+        return msg
+
     def get_field_names(self):
         """Retorna lista de nomes de campos."""
         return [f[0] for f in self.fields]
-    
+
+    def get_values(self):
+        """Retorna os valores na ordem do DataSet."""
+        return [f[1] for f in self.fields]
+
     def get_field(self, name):
         """Retorna valor de um campo por nome."""
         for fname, value, type_id in self.fields:
@@ -562,228 +756,321 @@ class UADPDataSetMessage:
         return None
 
 
+def _decode_datavalue(data, offset):
+    """DataValue binário (Part 6, §5.2.2.17). Retorna (valor, tipo, status, offset)."""
+    mask = data[offset]
+    offset += 1
+    value, type_id, status = None, 0, StatusCode.GOOD
+    if mask & 0x01:
+        value, type_id, offset = UADPVariant.decode(data, offset)
+    if mask & 0x02:
+        status, offset = UADPDecoder.decode_uint32(data, offset)
+    if mask & 0x04:
+        offset += 8  # SourceTimestamp
+    if mask & 0x10:
+        offset += 2  # SourcePicoseconds
+    if mask & 0x08:
+        offset += 8  # ServerTimestamp
+    if mask & 0x20:
+        offset += 2  # ServerPicoseconds
+    return (value, type_id, status, offset)
+
+
 # =============================================================================
 # UADP NetworkMessage
 # =============================================================================
 
 class UADPNetworkMessage:
     """
-    NetworkMessage em formato UADP binário.
-    Envelope principal contendo DataSetMessages.
+    NetworkMessage em formato UADP binário (Part 14, §7.2.2.2).
+
+    Com os valores padrão (PublisherId String, DataSetClassId informado,
+    sem GroupHeader, com PayloadHeader, DataSetMessage Variant) o encode()
+    gera exatamente o formato validado com o OPC Labs OpcCmd:
+
+        UADPFlags 0xD1 | ExtendedFlags1 0x0C | PublisherId | DataSetClassId
+        | Count + DataSetWriterIds | DataSetMessages
     """
-    
+
     VERSION = 1
-    
-    def __init__(self, publisher_id, writer_group_id=1):
+    last_error = None  # motivo da última falha de decode()
+
+    def __init__(self, publisher_id, writer_group_id=1, dataset_class_id=None):
         self.publisher_id = publisher_id
         self.writer_group_id = writer_group_id
+        self.dataset_class_id = dataset_class_id  # 16 bytes (GUID) ou None
         self.dataset_messages = []
         self.sequence_number = 0
+        self.group_version = 0
+        self.network_message_number = 1
         self.timestamp = None
-        
-        # Configurações de encoding
-        self.include_group_header = True
+
+        # Configurações de encoding (padrão = formato validado no OpcCmd)
+        self.include_group_header = False
         self.include_payload_header = True
-        self.publisher_id_type = UADPFlags.PUBLISHER_ID_STRING
-    
+
+        # Preenchidos pelo decode (mantidos por compatibilidade)
+        self._raw_payload = b""
+        self._writer_ids = []
+        self._ds_count = 0
+
     def add_dataset_message(self, dataset_msg):
         """Adiciona DataSetMessage."""
         self.dataset_messages.append(dataset_msg)
-    
+
+    def _publisher_id_type(self):
+        pid = self.publisher_id
+        if isinstance(pid, str):
+            return UADPFlags.PUBLISHER_ID_STRING
+        if not isinstance(pid, int) or pid < 0:
+            raise ValueError("PublisherId deve ser str ou inteiro >= 0")
+        if pid <= 0xFF:
+            return UADPFlags.PUBLISHER_ID_BYTE
+        if pid <= 0xFFFF:
+            return UADPFlags.PUBLISHER_ID_UINT16
+        if pid <= 0xFFFFFFFF:
+            return UADPFlags.PUBLISHER_ID_UINT32
+        return UADPFlags.PUBLISHER_ID_UINT64
+
     def encode(self):
         """
         Codifica NetworkMessage completa em UADP.
-        
+
         Returns:
             bytes: Mensagem UADP binária
         """
         buffer = bytearray()
-        
+        count = len(self.dataset_messages)
+        if count > 255:
+            raise ValueError("no máximo 255 DataSetMessages por NetworkMessage")
+        if count != 1 and not self.include_payload_header:
+            raise ValueError("sem PayloadHeader só cabe uma DataSetMessage")
+
+        pid_type = self._publisher_id_type()
+        ext1 = pid_type
+        if self.dataset_class_id is not None:
+            if len(self.dataset_class_id) != 16:
+                raise ValueError("DataSetClassId deve ter 16 bytes")
+            ext1 |= UADPFlags.EXT1_DATASET_CLASS_ID
+
         # ===== 1. NetworkMessage Header =====
-        
-        # Byte 1: Version + Flags
         flags = self.VERSION & UADPFlags.VERSION_MASK
         flags |= UADPFlags.PUBLISHER_ID_ENABLED
         if self.include_group_header:
             flags |= UADPFlags.GROUP_HEADER_ENABLED
         if self.include_payload_header:
             flags |= UADPFlags.PAYLOAD_HEADER_ENABLED
+        if ext1:
+            # Sem ExtendedFlags1 o PublisherId é Byte e não há DataSetClassId
+            flags |= UADPFlags.EXTENDED_FLAGS1_ENABLED
         buffer.append(flags)
-        
-        # Extended Flags (não usado nesta versão simplificada)
-        
-        # PublisherId
-        if isinstance(self.publisher_id, str):
-            # String PublisherId
-            buffer.append(UADPFlags.PUBLISHER_ID_STRING)
-            buffer.extend(UADPEncoder.encode_string(self.publisher_id))
-        elif isinstance(self.publisher_id, int):
-            if self.publisher_id <= 255:
-                buffer.append(UADPFlags.PUBLISHER_ID_BYTE)
-                buffer.append(self.publisher_id)
-            elif self.publisher_id <= 65535:
-                buffer.append(UADPFlags.PUBLISHER_ID_UINT16)
-                buffer.extend(ustruct.pack('<H', self.publisher_id))
-            else:
-                buffer.append(UADPFlags.PUBLISHER_ID_UINT32)
-                buffer.extend(ustruct.pack('<I', self.publisher_id))
-        
+        if ext1:
+            buffer.append(ext1)
+
+        # PublisherId (tipo dado pelos bits 0-2 do ExtendedFlags1)
+        pid = self.publisher_id
+        if pid_type == UADPFlags.PUBLISHER_ID_STRING:
+            buffer.extend(UADPEncoder.encode_string(pid))
+        elif pid_type == UADPFlags.PUBLISHER_ID_BYTE:
+            buffer.append(pid)
+        elif pid_type == UADPFlags.PUBLISHER_ID_UINT16:
+            buffer.extend(ustruct.pack('<H', pid))
+        elif pid_type == UADPFlags.PUBLISHER_ID_UINT32:
+            buffer.extend(ustruct.pack('<I', pid))
+        else:
+            buffer.extend(ustruct.pack('<Q', pid))
+
+        # DataSetClassId
+        if self.dataset_class_id is not None:
+            buffer.extend(self.dataset_class_id)
+
         # ===== 2. Group Header (opcional) =====
         if self.include_group_header:
-            # GroupFlags (1 byte)
-            group_flags = 0x03  # WriterGroupId + GroupVersion enabled
-            buffer.append(group_flags)
-            
-            # WriterGroupId (2 bytes)
-            buffer.extend(ustruct.pack('<H', self.writer_group_id))
-            
-            # GroupVersion (4 bytes) - usando 0 para simplicidade
-            buffer.extend(ustruct.pack('<I', 0))
-            
-            # NetworkMessageNumber (2 bytes)
+            buffer.append(UADPFlags.GROUP_WRITER_GROUP_ID
+                          | UADPFlags.GROUP_GROUP_VERSION
+                          | UADPFlags.GROUP_NETWORK_MESSAGE_NUMBER
+                          | UADPFlags.GROUP_SEQUENCE_NUMBER)
+            buffer.extend(ustruct.pack('<H', self.writer_group_id & 0xFFFF))
+            buffer.extend(ustruct.pack('<I', self.group_version & 0xFFFFFFFF))
+            buffer.extend(ustruct.pack('<H', self.network_message_number & 0xFFFF))
             buffer.extend(ustruct.pack('<H', self.sequence_number & 0xFFFF))
-        
+
         # ===== 3. Payload Header =====
         if self.include_payload_header:
-            # Count of DataSetMessages (1 byte)
-            buffer.append(len(self.dataset_messages))
-            
-            # DataSetWriterIds (2 bytes cada)
+            buffer.append(count)
             for ds_msg in self.dataset_messages:
                 buffer.extend(ustruct.pack('<H', ds_msg.dataset_writer_id))
-        
+
         # ===== 4. Payload: DataSetMessages =====
-        if len(self.dataset_messages) > 1:
-            # Multiple messages: precisa de sizes
-            encoded_messages = [msg.encode() for msg in self.dataset_messages]
-            
-            # Sizes (2 bytes cada)
-            for enc_msg in encoded_messages:
+        encoded = [ds.encode() for ds in self.dataset_messages]
+        if self.include_payload_header and count > 1:
+            for enc_msg in encoded:
                 buffer.extend(ustruct.pack('<H', len(enc_msg)))
-            
-            # Messages
-            for enc_msg in encoded_messages:
-                buffer.extend(enc_msg)
-        else:
-            # Single message: direto
-            for ds_msg in self.dataset_messages:
-                buffer.extend(ds_msg.encode())
-        
+        for enc_msg in encoded:
+            buffer.extend(enc_msg)
+
         return bytes(buffer)
-    
+
     def encode_minimal(self):
         """
-        Encoding mínimo para máxima eficiência.
-        Remove headers opcionais.
+        Encoding mínimo válido: sem DataSetClassId nem GroupHeader e
+        ExtendedFlags1 só se o tipo do PublisherId exigir.
         """
-        buffer = bytearray()
-        
-        # Flags mínimas
-        flags = self.VERSION | UADPFlags.PUBLISHER_ID_ENABLED
-        buffer.append(flags)
-        
-        # PublisherId como byte se possível
-        if isinstance(self.publisher_id, int) and self.publisher_id <= 255:
-            buffer.append(UADPFlags.PUBLISHER_ID_BYTE)
-            buffer.append(self.publisher_id)
-        else:
-            buffer.append(UADPFlags.PUBLISHER_ID_STRING)
-            pub_bytes = str(self.publisher_id).encode('utf-8')[:16]  # Max 16 chars
-            buffer.extend(ustruct.pack('<i', len(pub_bytes)))
-            buffer.extend(pub_bytes)
-        
-        # DataSetMessage count
-        buffer.append(len(self.dataset_messages))
-        
-        # DataSetMessages direto
-        for ds_msg in self.dataset_messages:
-            buffer.extend(ds_msg.encode())
-        
-        return bytes(buffer)
-    
+        saved = (self.dataset_class_id, self.include_group_header,
+                 self.include_payload_header)
+        self.dataset_class_id = None
+        self.include_group_header = False
+        self.include_payload_header = True
+        try:
+            return self.encode()
+        finally:
+            (self.dataset_class_id, self.include_group_header,
+             self.include_payload_header) = saved
+
     @staticmethod
-    def decode(data):
+    def decode(data, raw_field_types=None, field_names=None):
         """
-        Decodifica NetworkMessage UADP.
-        
+        Decodifica NetworkMessage UADP, incluindo DataSetMessages e campos.
+
         Args:
             data: bytes da mensagem
-        
+            raw_field_types: dict {DataSetWriterId: [type_id, ...]}, só
+                             necessário para DataSetMessages em RawData
+            field_names: dict {DataSetWriterId: [nome, ...]} (opcional)
+
         Returns:
-            UADPNetworkMessage ou None se inválido
+            UADPNetworkMessage, ou None se inválido/não suportado
+            (o motivo fica em UADPNetworkMessage.last_error)
         """
-        if len(data) < 2:
+        UADPNetworkMessage.last_error = None
+        try:
+            return UADPNetworkMessage._decode(data, raw_field_types or {},
+                                              field_names or {})
+        except Exception as e:
+            UADPNetworkMessage.last_error = "mensagem truncada ou inválida: %s" % e
             return None
-        
+
+    @staticmethod
+    def _fail(reason):
+        UADPNetworkMessage.last_error = reason
+        return None
+
+    @staticmethod
+    def _decode(data, raw_field_types, field_names):
+        if len(data) < 2:
+            return UADPNetworkMessage._fail("mensagem curta demais")
+
         offset = 0
         msg = UADPNetworkMessage("", 0)
-        
-        # Flags
+
         flags = data[offset]
         offset += 1
-        
         version = flags & UADPFlags.VERSION_MASK
         if version != 1:
-            print(f"[UADP] Versão não suportada: {version}")
-            return None
-        
-        has_publisher_id = flags & UADPFlags.PUBLISHER_ID_ENABLED
-        has_group_header = flags & UADPFlags.GROUP_HEADER_ENABLED
-        has_payload_header = flags & UADPFlags.PAYLOAD_HEADER_ENABLED
-        
-        # PublisherId
-        if has_publisher_id:
-            pub_type = data[offset]
+            return UADPNetworkMessage._fail("versão UADP não suportada: %d" % version)
+
+        ext1 = 0
+        ext2 = 0
+        if flags & UADPFlags.EXTENDED_FLAGS1_ENABLED:
+            ext1 = data[offset]
             offset += 1
-            
-            if pub_type == UADPFlags.PUBLISHER_ID_BYTE:
-                msg.publisher_id = data[offset]
+            if ext1 & UADPFlags.EXT1_EXTENDED_FLAGS2:
+                ext2 = data[offset]
                 offset += 1
-            elif pub_type == UADPFlags.PUBLISHER_ID_UINT16:
-                msg.publisher_id = ustruct.unpack_from('<H', data, offset)[0]
-                offset += 2
-            elif pub_type == UADPFlags.PUBLISHER_ID_UINT32:
-                msg.publisher_id = ustruct.unpack_from('<I', data, offset)[0]
-                offset += 4
-            elif pub_type == UADPFlags.PUBLISHER_ID_STRING:
+
+        if ext2 & UADPFlags.EXT2_CHUNK:
+            return UADPNetworkMessage._fail("NetworkMessage em chunks não suportada")
+        if ext2 & UADPFlags.EXT2_PROMOTED_FIELDS:
+            return UADPNetworkMessage._fail("PromotedFields não suportados")
+        if ext2 & UADPFlags.EXT2_MESSAGE_TYPE_MASK:
+            return UADPNetworkMessage._fail("só NetworkMessage de dados é suportada")
+        if ext1 & UADPFlags.EXT1_SECURITY:
+            return UADPNetworkMessage._fail("segurança (SecurityHeader) ainda não suportada")
+
+        # PublisherId
+        if flags & UADPFlags.PUBLISHER_ID_ENABLED:
+            pid_type = ext1 & UADPFlags.PUBLISHER_ID_TYPE_MASK
+            if pid_type == UADPFlags.PUBLISHER_ID_BYTE:
+                msg.publisher_id, offset = UADPDecoder.decode_byte(data, offset)
+            elif pid_type == UADPFlags.PUBLISHER_ID_UINT16:
+                msg.publisher_id, offset = UADPDecoder.decode_uint16(data, offset)
+            elif pid_type == UADPFlags.PUBLISHER_ID_UINT32:
+                msg.publisher_id, offset = UADPDecoder.decode_uint32(data, offset)
+            elif pid_type == UADPFlags.PUBLISHER_ID_UINT64:
+                msg.publisher_id, offset = UADPDecoder.decode_uint64(data, offset)
+            elif pid_type == UADPFlags.PUBLISHER_ID_STRING:
                 msg.publisher_id, offset = UADPDecoder.decode_string(data, offset)
-        
+            else:
+                return UADPNetworkMessage._fail("tipo de PublisherId reservado: %d" % pid_type)
+        else:
+            msg.publisher_id = None
+
+        # DataSetClassId
+        if ext1 & UADPFlags.EXT1_DATASET_CLASS_ID:
+            msg.dataset_class_id = bytes(data[offset:offset + 16])
+            if len(msg.dataset_class_id) != 16:
+                raise ValueError("DataSetClassId truncado")
+            offset += 16
+
         # Group Header
-        if has_group_header:
+        if flags & UADPFlags.GROUP_HEADER_ENABLED:
+            msg.include_group_header = True
             group_flags = data[offset]
             offset += 1
-            
-            if group_flags & 0x01:  # WriterGroupId
-                msg.writer_group_id = ustruct.unpack_from('<H', data, offset)[0]
-                offset += 2
-            
-            if group_flags & 0x02:  # GroupVersion
-                offset += 4  # Skip
-            
-            if group_flags & 0x04:  # NetworkMessageNumber
-                msg.sequence_number = ustruct.unpack_from('<H', data, offset)[0]
-                offset += 2
-        
+            if group_flags & UADPFlags.GROUP_WRITER_GROUP_ID:
+                msg.writer_group_id, offset = UADPDecoder.decode_uint16(data, offset)
+            if group_flags & UADPFlags.GROUP_GROUP_VERSION:
+                msg.group_version, offset = UADPDecoder.decode_uint32(data, offset)
+            if group_flags & UADPFlags.GROUP_NETWORK_MESSAGE_NUMBER:
+                msg.network_message_number, offset = UADPDecoder.decode_uint16(data, offset)
+            if group_flags & UADPFlags.GROUP_SEQUENCE_NUMBER:
+                msg.sequence_number, offset = UADPDecoder.decode_uint16(data, offset)
+
         # Payload Header
         ds_count = 1
         writer_ids = []
-        
-        if has_payload_header:
+        msg.include_payload_header = bool(flags & UADPFlags.PAYLOAD_HEADER_ENABLED)
+        if msg.include_payload_header:
             ds_count = data[offset]
             offset += 1
-            
             for _ in range(ds_count):
-                wid = ustruct.unpack_from('<H', data, offset)[0]
+                wid, offset = UADPDecoder.decode_uint16(data, offset)
                 writer_ids.append(wid)
-                offset += 2
-        
-        # Nota: Decodificação completa de DataSetMessages requer
-        # conhecimento do schema (tipos dos campos)
-        # Por enquanto, armazenamos os bytes restantes
-        msg._raw_payload = data[offset:]
+        else:
+            writer_ids.append(None)  # sem PayloadHeader: o WriterId não vem no fio
+
+        # Timestamp / PicoSeconds do cabeçalho estendido
+        if ext1 & UADPFlags.EXT1_TIMESTAMP:
+            msg.timestamp, offset = UADPDecoder.decode_datetime(data, offset)
+        if ext1 & UADPFlags.EXT1_PICOSECONDS:
+            offset += 2
+
+        # Sizes (só com PayloadHeader e mais de uma DataSetMessage)
+        sizes = None
+        if msg.include_payload_header and ds_count > 1:
+            sizes = []
+            for _ in range(ds_count):
+                size, offset = UADPDecoder.decode_uint16(data, offset)
+                sizes.append(size)
+
+        msg._raw_payload = bytes(data[offset:])
         msg._writer_ids = writer_ids
         msg._ds_count = ds_count
-        
+
+        # Payload: DataSetMessages
+        for i in range(ds_count):
+            wid = writer_ids[i]
+            end = offset + sizes[i] if sizes else len(data)
+            if end > len(data):
+                raise ValueError("tamanho da DataSetMessage passa do fim da mensagem")
+            ds = UADPDataSetMessage.decode(
+                data, offset, end, wid,
+                raw_field_types=raw_field_types.get(wid),
+                field_names=field_names.get(wid))
+            msg.dataset_messages.append(ds)
+            if sizes:
+                offset = end
+
         return msg
 
 
@@ -797,16 +1084,21 @@ class UADPPublisher:
     Interface similar ao OPCUAPublisher (JSON) para fácil migração.
     """
     
-    def __init__(self, publisher_id, mqtt_client, base_topic="opcua/uadp"):
+    def __init__(self, publisher_id, mqtt_client, base_topic="opcua/uadp",
+                 dataset_class_id=None):
         """
         Args:
             publisher_id: Identificador do publisher (string ou int)
             mqtt_client: Instância MQTTClient configurada
             base_topic: Tópico MQTT base
+            dataset_class_id: GUID de 16 bytes do DataSetClass (opcional).
+                              Com ele e publisher_id string, a mensagem sai
+                              no formato validado com o OpcCmd.
         """
         self.publisher_id = publisher_id
         self.mqtt = mqtt_client
         self.base_topic = base_topic
+        self.dataset_class_id = dataset_class_id
         self.message_count = 0
         self.connected = False
         self.writer_group_id = 1
@@ -857,7 +1149,8 @@ class UADPPublisher:
             # Cria NetworkMessage
             net_msg = UADPNetworkMessage(
                 publisher_id=self.publisher_id,
-                writer_group_id=self.writer_group_id
+                writer_group_id=self.writer_group_id,
+                dataset_class_id=self.dataset_class_id
             )
             net_msg.sequence_number = self.message_count
             
@@ -1054,7 +1347,8 @@ class UADPSubscriber:
             else:
                 self.stats["errors"] += 1
                 if self._on_error_callback:
-                    self._on_error_callback("Falha ao decodificar", payload)
+                    reason = UADPNetworkMessage.last_error or "Falha ao decodificar"
+                    self._on_error_callback(reason, payload)
                     
         except Exception as e:
             self.stats["errors"] += 1
@@ -1286,6 +1580,8 @@ def example_usage():
         print(f"    PublisherId: {decoded.publisher_id}")
         print(f"    WriterGroupId: {decoded.writer_group_id}")
         print(f"    DataSetMessages: {decoded._ds_count}")
+        for ds in decoded.dataset_messages:
+            print(f"    Writer {ds.dataset_writer_id}: {ds.get_values()}")
     
     print("\n[OK] Módulo UADP funcionando!")
     return True
