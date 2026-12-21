@@ -63,8 +63,11 @@ def encode_uadp_interop(publisher_id, dataset_writer_id, fields):
     """
     Encodes UADP NetworkMessage in the interop-validated format.
 
-    Uses UADPEncoder for field serialization + v7 NetworkMessage header
-    validated against OPC Labs OpcCmd (certified OPC Foundation tool).
+    The v7 format validated against OPC Labs OpcCmd (certified OPC
+    Foundation tool) now lives in the library: UADPNetworkMessage.encode()
+    with a String PublisherId and a DataSetClassId produces it byte for byte
+    (UADPFlags 0xD1, ExtendedFlags1 0x0C, PayloadHeader, Variant fields
+    with FieldCount).
 
     Args:
         publisher_id: str - publisher name
@@ -74,35 +77,14 @@ def encode_uadp_interop(publisher_id, dataset_writer_id, fields):
     Returns:
         bytes - complete UADP NetworkMessage
     """
-    from opcua_uadp import UADPEncoder, OPCUATypes
+    from opcua_uadp import UADPNetworkMessage, UADPDataSetMessage
 
-    buf = bytearray()
-
-    # --- NetworkMessage Header (IEC 62541-14 sec. 7.2.2.2) ---
-    buf.append(0xD1)  # UADPFlags
-    buf.append(0x0C)  # ExtendedFlags1 (String PubId + DataSetClassId)
-
-    # PublisherId (String)
-    pub_bytes = publisher_id.encode('utf-8')
-    buf.extend(ustruct.pack('<i', len(pub_bytes)))
-    buf.extend(pub_bytes)
-
-    # DataSetClassId (16 bytes GUID)
-    buf.extend(DATASET_CLASS_ID)
-
-    # --- Payload Header ---
-    buf.append(0x01)  # 1 DataSetMessage
-    buf.extend(ustruct.pack('<H', dataset_writer_id))
-
-    # --- DataSetMessage (Variant encoding, sec. 7.2.2.3) ---
-    buf.append(0x01)  # DataSetFlags1: Valid=1, FieldEncoding=Variant
-    buf.extend(ustruct.pack('<H', len(fields)))  # FieldCount (sec. 7.2.2.3.3.1)
-
+    msg = UADPNetworkMessage(publisher_id, dataset_class_id=DATASET_CLASS_ID)
+    ds = UADPDataSetMessage(dataset_writer_id)
     for name, value, type_id in fields:
-        buf.append(type_id)  # Variant TypeId
-        buf.extend(UADPEncoder.encode_value(value, type_id))
-
-    return bytes(buf)
+        ds.add_field(name, value, type_id)
+    msg.add_dataset_message(ds)
+    return msg.encode()
 
 
 # =============================================================================
